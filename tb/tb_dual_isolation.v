@@ -22,6 +22,8 @@ module tb_dual_isolation;
     reg a_mem_req_ready, a_mem_rsp_valid, b_mem_req_ready, b_mem_rsp_valid;
     reg [31:0] a_mem_rsp_rdata, b_mem_rsp_rdata;
     wire [15:0] a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb;
+    wire [15:0] a_cnt_inv_wb, b_cnt_inv_wb;
+    wire        a_invdirty_policy, b_invdirty_policy;
 
     reg [31:0] mem_a [0:1023];
     reg [31:0] mem_b [0:1023];
@@ -51,6 +53,8 @@ module tb_dual_isolation;
         .a_mem_rsp_err   (1'b0),
         .a_cnt_miss      (a_cnt_miss),
         .a_cnt_wb        (a_cnt_wb),
+        .a_cnt_inv_wb    (a_cnt_inv_wb),
+        .a_invdirty_policy (a_invdirty_policy),
         .b_req_valid     (b_req_valid),
         .b_req_ready     (b_req_ready),
         .b_req_op        (b_req_op),
@@ -70,7 +74,9 @@ module tb_dual_isolation;
         .b_mem_rsp_rdata (b_mem_rsp_rdata),
         .b_mem_rsp_err   (1'b0),
         .b_cnt_miss      (b_cnt_miss),
-        .b_cnt_wb        (b_cnt_wb)
+        .b_cnt_wb        (b_cnt_wb),
+        .b_cnt_inv_wb    (b_cnt_inv_wb),
+        .b_invdirty_policy (b_invdirty_policy)
     );
 
     initial clk = 1'b0;
@@ -152,8 +158,65 @@ module tb_dual_isolation;
         run_a(`WC_OP_READ,  14'h0010, 32'd0);
         if (a_rsp_rdata !== 32'hA1A1_0010 || a_cnt_wb < 16'd1) errors = errors + 1;
 
-        $display("SUMMARY a_miss=%0d a_wb=%0d b_miss=%0d b_wb=%0d errors=%0d",
-                 a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb, errors);
+        // ---- 按地址失效的私有账目隔离：两通道同址脏行并发取样，互不串账 ----
+`ifdef WC_INVDIRTY_FLUSH
+        if (a_invdirty_policy !== 1'b1 || b_invdirty_policy !== 1'b1) errors = errors + 1;
+`else
+        if (a_invdirty_policy !== 1'b0 || b_invdirty_policy !== 1'b0) errors = errors + 1;
+`endif
+
+        // 两通道同地址 0x0020 各自写脏，落在彼此独立的缓存里
+        run_a(`WC_OP_WRITE, 14'h0020, 32'hACAC_0020);
+        run_b(`WC_OP_WRITE, 14'h0020, 32'hBCBC_0020);
+
+        // 双线程并发对同址各自下发按址失效（同拍发起、各自收口）
+        begin : INV_CONCURRENT
+            reg [15:0] a_inv_wb_before;
+            reg [15:0] b_inv_wb_before;
+            a_inv_wb_before = a_cnt_inv_wb;
+            b_inv_wb_before = b_cnt_inv_wb;
+            @(negedge clk);
+            while (!a_req_ready || !b_req_ready) @(negedge clk);
+            a_req_valid = 1'b1; a_req_op = `WC_OP_INV_ADDR; a_req_addr = 14'h0020; a_req_wdata = 32'd0; a_req_wstrb = 4'b0000;
+            b_req_valid = 1'b1; b_req_op = `WC_OP_INV_ADDR; b_req_addr = 14'h0020; b_req_wdata = 32'd0; b_req_wstrb = 4'b0000;
+            @(negedge clk);
+            a_req_valid = 1'b0;
+            b_req_valid = 1'b0;
+            while (!a_rsp_valid) @(posedge clk);
+            while (!b_rsp_valid) @(posedge clk);
+            if (!a_rsp_hit || !b_rsp_hit) begin
+                $display("FAIL_DUAL_INV_HIT a_hit=%0d b_hit=%0d", a_rsp_hit, b_rsp_hit);
+                errors = errors + 1;
+            end
+            // 私有读数必须各自分开：两通道失效刷写计数增量相同且互不挪用
+            if (a_cnt_inv_wb - a_inv_wb_before !== b_cnt_inv_wb - b_inv_wb_before) begin
+                $display("FAIL_DUAL_INV_WB_SPLIT a_delta=%0d b_delta=%0d",
+                         a_cnt_inv_wb - a_inv_wb_before, b_cnt_inv_wb - b_inv_wb_before);
+                errors = errors + 1;
+            end
+        end
+
+        // 甲再失效一次自己的另一处脏行，乙的失效计数不得随之变化
+        begin : INV_ONE_SIDED
+            reg [15:0] b_inv_wb_hold;
+            b_inv_wb_hold = b_cnt_inv_wb;
+            run_a(`WC_OP_WRITE, 14'h0024, 32'hADAD_0024);
+            run_a(`WC_OP_INV_ADDR, 14'h0024, 32'd0);
+            if (b_cnt_inv_wb !== b_inv_wb_hold) begin
+                $display("FAIL_DUAL_INV_ISOLATION b_cnt_inv_wb drifted %0d -> %0d",
+                         b_inv_wb_hold, b_cnt_inv_wb);
+                errors = errors + 1;
+            end
+            // 失效后甲必须缺失回填
+            run_a(`WC_OP_READ, 14'h0024, 32'd0);
+            if (a_rsp_hit) begin
+                $display("FAIL_DUAL_POSTINV_HIT");
+                errors = errors + 1;
+            end
+        end
+
+        $display("SUMMARY a_miss=%0d a_wb=%0d a_inv_wb=%0d b_miss=%0d b_wb=%0d b_inv_wb=%0d errors=%0d",
+                 a_cnt_miss, a_cnt_wb, a_cnt_inv_wb, b_cnt_miss, b_cnt_wb, b_cnt_inv_wb, errors);
         if (errors == 0) begin
             $display("SIM_PASS dual_isolation");
         end else begin

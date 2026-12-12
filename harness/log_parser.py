@@ -49,6 +49,76 @@ def parse_summary(log: str) -> dict[str, str]:
     return rows[-1] if rows else {}
 
 
+def parse_invdirty_logs(drop_log: str, flush_log: str) -> dict:
+    """解析双策略脏行按址失效日志，核对互斥账目与三处账本一致性。"""
+    drop_rows = parse_tagged_lines(drop_log, "INVDIRTY")
+    flush_rows = parse_tagged_lines(flush_log, "INVDIRTY")
+    drop_policy = parse_tagged_lines(drop_log, "INVDIRTY_POLICY")
+    flush_policy = parse_tagged_lines(flush_log, "INVDIRTY_POLICY")
+
+    def index_samples(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+        return {r.get("sample", ""): r for r in rows if "sample" in r}
+
+    drop_map = index_samples(drop_rows)
+    flush_map = index_samples(flush_rows)
+
+    sample_names = {
+        "1": "S1 路零脏行按址失效",
+        "2": "S2 路一脏行按址失效",
+        "3": "S3 干净行按址失效对照",
+        "4": "S4 无失效指令对照",
+    }
+    table_rows: list[list[str]] = []
+    locked = True
+    for sid in ("1", "2", "3", "4"):
+        d = drop_map.get(sid, {})
+        f = flush_map.get(sid, {})
+        d_burst = d.get("burst", "—")
+        f_burst = f.get("burst", "—")
+        # 清行冲刷页计数钩与慢存回填页总线记录必须同数
+        d_aligned = d.get("inv_wb") == d.get("bus_burst")
+        f_aligned = f.get("inv_wb") == f.get("bus_burst")
+        if not d_aligned or not f_aligned:
+            locked = False
+        # 脏行样本（S1/S2）两策略突发结果必须整套互换；对照档（S3/S4）恒为零
+        if sid in ("1", "2"):
+            swapped = d_burst == "0" and f_burst == "1"
+        else:
+            swapped = d_burst == "0" and f_burst == "0"
+        if not swapped:
+            locked = False
+        table_rows.append(
+            [
+                sample_names[sid],
+                f"直接作废 {d_burst} 次",
+                f"刷后再废 {f_burst} 次",
+                "整套互换" if swapped else "账目失配",
+                "钩账一致" if (d_aligned and f_aligned) else "钩账脱节",
+            ]
+        )
+
+    hook_ok = bool(drop_policy) and bool(flush_policy) and drop_policy[0].get(
+        "hook"
+    ) == "0" and flush_policy[0].get("hook") == "1"
+    drop_ok = "SIM_PASS inv_dirty_drop" in drop_log
+    flush_ok = "SIM_PASS inv_dirty_flush" in flush_log
+    passed = locked and hook_ok and drop_ok and flush_ok
+
+    drop_summary = parse_summary(drop_log)
+    flush_summary = parse_summary(flush_log)
+    return {
+        "passed": passed,
+        "table_rows": table_rows,
+        "hook_ok": hook_ok,
+        "drop_inv_wb": drop_summary.get("inv_wb", "0"),
+        "flush_inv_wb": flush_summary.get("inv_wb", "0"),
+        "drop_bus_bursts": drop_summary.get("bus_bursts", "0"),
+        "flush_bus_bursts": flush_summary.get("bus_bursts", "0"),
+        "drop_bus_beats": drop_summary.get("bus_beats", "0"),
+        "flush_bus_beats": flush_summary.get("bus_beats", "0"),
+    }
+
+
 def parse_wave_tracks(log: str, limit: int = 48) -> tuple[list[dict], list[list[str]]]:
     samples = parse_tagged_lines(log, "WAVE")[:limit]
     if not samples:

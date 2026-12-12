@@ -54,7 +54,7 @@ def overview_view() -> dict:
                 [
                     f"{i:02d}",
                     name,
-                    "查表与掩码" if i <= 6 else ("替换与写回" if i <= 9 else ("突发回填" if i <= 13 else ("维护与守望" if i <= 19 else "隔离与联检"))),
+                    "查表与掩码" if i <= 6 else ("替换与写回" if i <= 9 else ("突发回填" if i <= 13 else ("维护与守望" if i <= 20 else "隔离与联检"))),
                 ]
                 for i, name in enumerate(traces, 1)
             ],
@@ -256,6 +256,7 @@ def maint_view(force_run: bool = False) -> dict:
     ok, log = _ensure_log("run_maint.sh", "maint.log", force_run=force_run)
     items = log_parser.parse_tagged_lines(log, "MAINT")
     summary = log_parser.parse_summary(log)
+    invdirty = invdirty_view(force_run=force_run)
 
     rows = [
         [
@@ -270,24 +271,77 @@ def maint_view(force_run: bool = False) -> dict:
         for i, m in enumerate(items, 1)
     ]
 
+    final_ok = ok and invdirty["status"] == "pass"
     return {
         "title": "清行冲刷",
-        "subtitle": "按地址精准失效清除与全片三十二行顺序扫描脏行落盘验证",
-        "status": "pass" if ok else "fail",
+        "subtitle": "按地址精准失效清除、脏行双策略互斥账目与全片三十二行顺序扫描脏行落盘验证",
+        "status": "pass" if final_ok else "fail",
         "metrics": [
-            {"label": "验证结论", "value": "维护动作准确" if ok else "维护偏差", "tone": "ok" if ok else "bad"},
+            {"label": "验证结论", "value": "维护动作准确" if final_ok else "维护偏差", "tone": "ok" if final_ok else "bad"},
             {"label": "冲刷写回行数", "value": summary.get("wb", "0"), "tone": "accent"},
+            {"label": "失效刷写（直接作废）", "value": f"{invdirty['drop_inv_wb']} 次", "tone": "ok" if invdirty["drop_inv_wb"] == "0" else "bad"},
+            {"label": "失效刷写（刷后再废）", "value": f"{invdirty['flush_inv_wb']} 次", "tone": "accent"},
             {"label": "维护指令计数", "value": summary.get("maint", "0"), "tone": "neutral"},
             {"label": "重复冲刷冗余", "value": "0 行" if ok else "存在异常", "tone": "ok" if ok else "bad"},
         ],
         "highlights": [
-            "按地址失效指令命中后立即清除对应路的有效位与脏位，后续读访问必须重新从慢存回填。",
+            "脏行按址失效两套互斥账目：直接作废当场熄灭有效位与脏位且总线零刷写；刷后再废先整行四字落盘，刷写突发完成后才清有效位。",
+            "干净行按址失效在两种策略下都只清有效位、绝不触发刷写；无失效指令对照样本全程绿灯。",
+            "清行冲刷页的失效刷写计数钩、慢存回填页的总线突发记录与黄金主存对读锁定同一策略，策略翻转后路零、路一脏行样本结果整套互换。",
             "全片冲刷遍历全部十六组共三十二行，只把有效且脏的行写回主存并清脏位，二次连续冲刷零多余写回。",
         ],
         "table": {
             "headers": ["序号", "操作", "字地址", "命中状态", "读回字", "累计写回", "累计维护"],
             "rows": rows,
         },
+        "secondary_table": {
+            "headers": ["失效样本", "直接作废·刷写突发", "刷后再废·刷写突发", "互斥账目", "三处钩账"],
+            "rows": invdirty["table"]["rows"],
+        },
+    }
+
+
+def invdirty_view(force_run: bool = False) -> dict:
+    if force_run:
+        ok, _ = runner.run_script("run_inv_dirty.sh")
+    else:
+        drop_log = runner.read_run_log("inv_dirty_drop.log")
+        flush_log = runner.read_run_log("inv_dirty_flush.log")
+        ok = bool(drop_log) and bool(flush_log)
+    drop_log = runner.read_run_log("inv_dirty_drop.log")
+    flush_log = runner.read_run_log("inv_dirty_flush.log")
+    info = log_parser.parse_invdirty_logs(drop_log, flush_log)
+    passed = ok and info["passed"]
+
+    return {
+        "title": "脏行失效双账",
+        "subtitle": "同一组按址失效样本在直接作废与刷后再废两套策略下的互斥刷写账目对读",
+        "status": "pass" if passed else "fail",
+        "metrics": [
+            {"label": "联检结论", "value": "互斥账目成立" if passed else "账目失配", "tone": "ok" if passed else "bad"},
+            {"label": "策略钩一致性", "value": "双钩正确" if info["hook_ok"] else "钩未对齐", "tone": "ok" if info["hook_ok"] else "bad"},
+            {"label": "直接作废·失效刷写", "value": f"{info['drop_inv_wb']} 行 / 总线 {info['drop_bus_bursts']} 突发", "tone": "ok" if info["drop_inv_wb"] == "0" else "bad"},
+            {"label": "刷后再废·失效刷写", "value": f"{info['flush_inv_wb']} 行 / 总线 {info['flush_bus_bursts']} 突发", "tone": "accent"},
+            {"label": "刷后再废·总线写拍", "value": f"{info['flush_bus_beats']} 拍", "tone": "neutral"},
+            {"label": "直接作废·总线写拍", "value": f"{info['drop_bus_beats']} 拍", "tone": "neutral"},
+        ],
+        "highlights": [
+            "四档样本固定为：路零脏行失效、路一脏行失效、干净行失效对照、无失效指令对照，策略全程一致。",
+            "策略翻转到对面后，路零与路一两组脏行样本的有无刷写突发整套互换；干净行与无失效对照始终零突发。",
+            "每个样本同时核对 DUT 失效刷写计数钩、慢存总线突发数与黄金主存逐字对读，任一脱节即判失败。",
+            "双核隔墙页的失效标记为每通道私有读数，双线程并发取样下两通道失效计数彼此分开、互不串账。",
+        ],
+        "table": {
+            "headers": ["失效样本", "直接作废·刷写突发", "刷后再废·刷写突发", "互斥账目", "三处钩账"],
+            "rows": info["table_rows"],
+        },
+        "hook_ok": info["hook_ok"],
+        "drop_inv_wb": info["drop_inv_wb"],
+        "flush_inv_wb": info["flush_inv_wb"],
+        "drop_bus_bursts": info["drop_bus_bursts"],
+        "flush_bus_bursts": info["flush_bus_bursts"],
+        "drop_bus_beats": info["drop_bus_beats"],
+        "flush_bus_beats": info["flush_bus_beats"],
     }
 
 
@@ -345,17 +399,19 @@ def dual_view(force_run: bool = False) -> dict:
 
     return {
         "title": "双核隔墙",
-        "subtitle": "双通道并行访问相同组号与地址，校验标记、数据载荷与写回计数完全隔离",
+        "subtitle": "双通道并行访问相同组号与地址，校验标记、数据载荷、写回与按址失效计数完全隔离",
         "status": "pass" if ok else "fail",
         "metrics": [
             {"label": "隔离结论", "value": "双通道零串扰" if ok else "发现串扰", "tone": "ok" if ok else "bad"},
             {"label": "通道甲缺失/写回", "value": f"{summary.get('a_miss', '0')} / {summary.get('a_wb', '0')}", "tone": "accent"},
             {"label": "通道乙缺失/写回", "value": f"{summary.get('b_miss', '0')} / {summary.get('b_wb', '0')}", "tone": "ok"},
+            {"label": "甲/乙失效刷写计数", "value": f"{summary.get('a_inv_wb', '0')} / {summary.get('b_inv_wb', '0')}", "tone": "neutral"},
             {"label": "偏差计数", "value": summary.get("errors", "0"), "tone": "ok" if summary.get("errors", "0") == "0" else "bad"},
         ],
         "highlights": [
             "通道甲与通道乙同时向组四地址 0x0010 写入不同数据，各自独立维护标记与脏位。",
             "通道甲随后连续写入同组新标记触发三路冲突写回，通道乙再次读出 0x0010 依旧直接命中且写回计数为零。",
+            "双线程对同址 0x0020 并发按址失效时，两通道失效刷写计数各自独立递增；甲单侧再失效一处脏行，乙的失效计数保持不动。",
         ],
         "table": {
             "headers": ["通道", "步序", "操作", "字地址", "结果", "读出字"],
@@ -370,6 +426,7 @@ def batch_view(force_run: bool = False) -> dict:
         ("冲突替换与脏行写回", "run_evict.sh", "evict.log"),
         ("多周期慢存回填突发", "run_refill.sh", "refill.log"),
         ("按址失效与全片冲刷", "run_maint.sh", "maint.log"),
+        ("脏行失效双策略互斥账目", "run_inv_dirty.sh", "inv_dirty_drop.log"),
         ("总线异常与超时守望", "run_watchdog.sh", "watchdog.log"),
         ("双通道并行隔离对照", "run_dual.sh", "dual.log"),
     ]
@@ -465,30 +522,35 @@ def verdict_view(force_run: bool = False) -> dict:
 
     batch = batch_view(force_run=False)
     synth = synth_view(force_run=False)
+    invdirty = invdirty_view(force_run=False)
     prof_ok, _ = runner.run_script("check_profiles.sh")
 
     batch_ok = batch["status"] == "pass"
     synth_ok = synth["status"] == "pass"
-    final_ok = batch_ok and synth_ok and prof_ok and (all_ok is not False)
+    invdirty_ok = invdirty["status"] == "pass"
+    final_ok = batch_ok and synth_ok and prof_ok and invdirty_ok and (all_ok is not False)
 
     rows = [
-        ["01", "六套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、守望与双通道隔离", "通过" if batch_ok else "未通过"],
+        ["01", "七套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、脏行失效双账、守望与双通道隔离", "通过" if batch_ok else "未通过"],
         ["02", "可综合零锁存器净查", "全核心模块层级综合，零隐含锁存器且零组合环路", "通过" if synth_ok else "未通过"],
-        ["03", "微架构配置方案完整性", "二十四组架构方案目录与基线配置齐备", "通过" if prof_ok else "未通过"],
+        ["03", "脏行按址失效策略锁定", "直接作废与刷后再废互斥账目，计数钩/总线/黄金主存三处同策略对读", "通过" if invdirty_ok else "未通过"],
+        ["04", "微架构配置方案完整性", "二十六组架构方案目录与基线配置齐备", "通过" if prof_ok else "未通过"],
     ]
 
     return {
         "title": "联检终评",
-        "subtitle": "同步验证波形仿真、黄金主存一致性与综合零锁存三项硬指标",
+        "subtitle": "同步验证波形仿真、黄金主存一致性、脏行失效策略与综合零锁存硬指标",
         "status": "pass" if final_ok else "fail",
         "metrics": [
             {"label": "终评结论", "value": "全项达标" if final_ok else "尚有缺口", "tone": "ok" if final_ok else "bad"},
-            {"label": "仿真检验", "value": "6/6 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
+            {"label": "仿真检验", "value": "7/7 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
+            {"label": "脏行失效策略", "value": "双账互锁" if invdirty_ok else "未锁定", "tone": "ok" if invdirty_ok else "bad"},
             {"label": "综合净查", "value": "零锁存" if synth_ok else "未通过", "tone": "ok" if synth_ok else "bad"},
-            {"label": "配置方案", "value": "24 组就绪" if prof_ok else "缺失", "tone": "ok" if prof_ok else "bad"},
+            {"label": "配置方案", "value": "26 组就绪" if prof_ok else "缺失", "tone": "ok" if prof_ok else "bad"},
         ],
         "highlights": [
-            "联检终评同时要求全部仿真激励通过、黄金主存零误差、逻辑综合零锁存器与配置目录完整，缺一不可。",
+            "联检终评同时要求全部仿真激励通过、黄金主存零误差、脏行失效双策略三处账目互锁、逻辑综合零锁存器与配置目录完整，缺一不可。",
+            "脏行失效策略翻转后，路零与路一脏行样本的刷写突发结果整套互换；冷启动重跑仍遵循同一套直接作废或刷后再废策略。",
             "点击上方“一键全量联检”可现场重跑全套仿真与综合流程并刷新所有页面数据。",
         ],
         "table": {

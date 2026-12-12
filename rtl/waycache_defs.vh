@@ -31,6 +31,17 @@
 `define WC_ST_FLUSH_SCAN  4'd9
 `define WC_ST_FLUSH_NEXT  4'd10
 `define WC_ST_ERR_RSP     4'd11
+`define WC_ST_INV_DONE    4'd12
+
+// 脏行按地址失效策略（编译期二选一，两套互斥账目）：
+//   WC_INVDIRTY_DROP=1：脏行直接作废，当场熄灭有效位与脏位，不发起任何刷写突发
+//   WC_INVDIRTY_FLUSH=1：脏行刷后再废，先把整行四字刷进下级慢存，再熄灭有效位
+// 干净行按地址失效在两种策略下都只清有效位，绝不触发刷写。
+`ifndef WC_INVDIRTY_DROP
+`ifndef WC_INVDIRTY_FLUSH
+`define WC_INVDIRTY_DROP 1
+`endif
+`endif
 
 // 下级慢存握手超时默认拍数上限
 `define WC_WATCHDOG_LIMIT 16'd64

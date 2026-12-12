@@ -27,6 +27,8 @@ module dual_bank_guard (
     input  wire                  a_mem_rsp_err,
     output wire [15:0]           a_cnt_miss,
     output wire [15:0]           a_cnt_wb,
+    output wire [15:0]           a_cnt_inv_wb,
+    output wire                  a_invdirty_policy,
 
     // 通道乙请求与应答
     input  wire                  b_req_valid,
@@ -49,7 +51,9 @@ module dual_bank_guard (
     input  wire [`WC_DATA_W-1:0] b_mem_rsp_rdata,
     input  wire                  b_mem_rsp_err,
     output wire [15:0]           b_cnt_miss,
-    output wire [15:0]           b_cnt_wb
+    output wire [15:0]           b_cnt_wb,
+    output wire [15:0]           b_cnt_inv_wb,
+    output wire                  b_invdirty_policy
 );
     waycache_top u_bank_alpha (
         .clk              (clk),
@@ -87,7 +91,9 @@ module dual_bank_guard (
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
-        .dbg_byte_parity  ()
+        .dbg_byte_parity  (),
+        .dbg_invdirty_policy (a_invdirty_policy),
+        .cnt_inv_wb       (a_cnt_inv_wb)
     );
 
     waycache_top u_bank_beta (
@@ -126,6 +132,8 @@ module dual_bank_guard (
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
-        .dbg_byte_parity  ()
+        .dbg_byte_parity  (),
+        .dbg_invdirty_policy (b_invdirty_policy),
+        .cnt_inv_wb       (b_cnt_inv_wb)
     );
 endmodule

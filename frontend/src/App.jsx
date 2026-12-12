@@ -16,6 +16,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/refill", label: "慢存回填" },
       { to: "/maint", label: "清行冲刷" },
+      { to: "/invdirty", label: "脏行失效双账" },
       { to: "/watchdog", label: "总线守望" },
       { to: "/dual", label: "双核隔墙" },
     ],
@@ -473,6 +474,10 @@ export default function App() {
             }
           />
           <Route path="/maint" element={<ViewPage endpoint="/api/maint" title="清行冲刷" runLabel="运行维护冲刷验证" />} />
+          <Route
+            path="/invdirty"
+            element={<ViewPage endpoint="/api/invdirty" title="脏行失效双账" runLabel="重跑双策略失效账目" />}
+          />
           <Route path="/watchdog" element={<ViewPage endpoint="/api/watchdog" title="总线守望" runLabel="运行异常守望验证" />} />
           <Route path="/dual" element={<ViewPage endpoint="/api/dual" title="双核隔墙" runLabel="运行双通道隔离验证" />} />
           <Route path="/batch" element={<ViewPage endpoint="/api/batch" title="成批轨检" runLabel="重跑全部六套激励" />} />

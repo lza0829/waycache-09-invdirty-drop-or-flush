@@ -46,7 +46,11 @@ module waycache_top (
     output wire [3:0]            dbg_state,
     output wire                  dbg_victim_way,
     output wire                  dbg_hit_way,
-    output wire [3:0]            dbg_byte_parity
+    output wire [3:0]            dbg_byte_parity,
+
+    // 脏行按址失效策略与旁路观测钩（供清行冲刷页、慢存回填页与黄金主存对读同账核对）
+    output wire                  dbg_invdirty_policy, // 1=脏行刷后再废，0=脏行直接作废
+    output wire [15:0]           cnt_inv_wb           // 仅按址失效触发的刷写突发行数
 );
     reg [3:0]            state;
     reg [1:0]            lat_op;
@@ -55,9 +59,25 @@ module waycache_top (
     reg [`WC_STRB_W-1:0] lat_wstrb;
     reg                  lat_victim_way;
     reg                  wb_from_flush;
+    reg                  wb_from_invalid;  // 标记写回突发源自按地址失效（脏行刷后再废）
     reg [`WC_IDX_W-1:0]  wb_src_set;
     reg                  wb_src_way;
     reg [`WC_OFF_W-1:0]  wb_load_cnt;
+    reg [15:0]           cnt_inv_wb_r;
+
+    // 脏行按址失效策略编译期读数：0=直接作废，1=刷后再废
+    wire                 invdirty_flush_en;
+`ifdef WC_INVDIRTY_FLUSH
+    assign invdirty_flush_en = 1'b1;
+`else
+    assign invdirty_flush_en = 1'b0;
+`endif
+    assign dbg_invdirty_policy = invdirty_flush_en;
+    assign cnt_inv_wb          = cnt_inv_wb_r;
+
+    // 按址失效命中路是否为脏（干净行在任一策略下都只清有效位、不发刷写）
+    wire                 hit_line_dirty;
+    assign hit_line_dirty = hit_way ? way1_dirty : way0_dirty;
 
     // 地址译码
     wire [`WC_TAG_W-1:0]  dec_tag;
@@ -476,6 +496,11 @@ module waycache_top (
                             tag_dirty_set = wb_src_set;
                             tag_dirty_way = wb_src_way;
                             tag_dirty_val = 1'b0;
+                        end else if (wb_from_invalid) begin
+                            // 按址失效刷写突发完成后才熄灭有效位（脏位随失效一同清除）
+                            tag_inv_en  = 1'b1;
+                            tag_inv_set = wb_src_set;
+                            tag_inv_way = wb_src_way;
                         end else begin
                             rf_start = 1'b1;
                         end
@@ -535,9 +560,17 @@ module waycache_top (
             `WC_ST_MAINT_INV: begin
                 inc_maint = 1'b1;
                 if (hit_any) begin
-                    tag_inv_en  = 1'b1;
-                    tag_inv_set = dec_set;
-                    tag_inv_way = hit_way;
+                    if (invdirty_flush_en && hit_line_dirty) begin
+                        // 脏行刷后再废：先装载整行发起四字刷写突发，完成后才清有效位
+                        wb_load_start    = 1'b1;
+                        wb_load_tag      = hit_way ? way1_tag : way0_tag;
+                        wb_load_set      = dec_set;
+                    end else begin
+                        // 脏行直接作废，或干净行常规失效：当场熄灭有效位（脏位随清）
+                        tag_inv_en  = 1'b1;
+                        tag_inv_set = dec_set;
+                        tag_inv_way = hit_way;
+                    end
                 end
             end
 
@@ -565,6 +598,10 @@ module waycache_top (
                 // 异常应答在时序块中发出
             end
 
+            `WC_ST_INV_DONE: begin
+                // 失效收口状态无组合驱动，所有控制信号保持默认值（零锁存纪律）
+            end
+
             default: begin
             end
         endcase
@@ -580,9 +617,11 @@ module waycache_top (
             lat_wstrb      <= 4'b0000;
             lat_victim_way <= 1'b0;
             wb_from_flush  <= 1'b0;
+            wb_from_invalid <= 1'b0;
             wb_src_set     <= {`WC_IDX_W{1'b0}};
             wb_src_way     <= 1'b0;
             wb_load_cnt    <= 2'd0;
+            cnt_inv_wb_r   <= 16'd0;
             rsp_valid      <= 1'b0;
             rsp_rdata      <= {`WC_DATA_W{1'b0}};
             rsp_hit        <= 1'b0;
@@ -654,6 +693,8 @@ module waycache_top (
                         end else if (wb_last_word) begin
                             if (wb_from_flush) begin
                                 state <= `WC_ST_FLUSH_NEXT;
+                            end else if (wb_from_invalid) begin
+                                state <= `WC_ST_INV_DONE;
                             end else begin
                                 state <= `WC_ST_REFILL_REQ;
                             end
@@ -693,10 +734,21 @@ module waycache_top (
                 end
 
                 `WC_ST_MAINT_INV: begin
-                    rsp_valid <= 1'b1;
-                    rsp_hit   <= hit_any;
-                    rsp_rdata <= {`WC_DATA_W{1'b0}};
-                    state     <= `WC_ST_IDLE;
+                    if (hit_any && invdirty_flush_en && hit_line_dirty) begin
+                        // 脏行刷后再废：锁存命中路，进入写回装载，应答等刷写完成后再发
+                        wb_from_flush   <= 1'b0;
+                        wb_from_invalid <= 1'b1;
+                        wb_src_set      <= dec_set;
+                        wb_src_way      <= hit_way;
+                        wb_load_cnt     <= 2'd0;
+                        state           <= `WC_ST_WB_LOAD;
+                    end else begin
+                        // 直接作废（含脏行 drop 策略与干净行常规失效）：本拍即收口
+                        rsp_valid <= 1'b1;
+                        rsp_hit   <= hit_any;
+                        rsp_rdata <= {`WC_DATA_W{1'b0}};
+                        state     <= `WC_ST_IDLE;
+                    end
                 end
 
                 `WC_ST_FLUSH_SCAN: begin
@@ -726,11 +778,22 @@ module waycache_top (
                 end
 
                 `WC_ST_ERR_RSP: begin
+                    wb_from_invalid <= 1'b0;
                     rsp_valid <= 1'b1;
                     rsp_hit   <= 1'b0;
                     rsp_err   <= 1'b1;
                     rsp_rdata <= {`WC_DATA_W{1'b0}};
                     state     <= `WC_ST_IDLE;
+                end
+
+                `WC_ST_INV_DONE: begin
+                    // 按址失效刷写突发已落盘且有效位已熄灭，此处补发维护应答并单独记账
+                    wb_from_invalid <= 1'b0;
+                    cnt_inv_wb_r    <= cnt_inv_wb_r + 16'd1;
+                    rsp_valid       <= 1'b1;
+                    rsp_hit         <= 1'b1;
+                    rsp_rdata       <= {`WC_DATA_W{1'b0}};
+                    state           <= `WC_ST_IDLE;
                 end
 
                 default: begin

@@ -7,8 +7,8 @@ for f in "$ROOT"/configs/profiles/*/profile.cfg; do
     COUNT=$((COUNT + 1))
   fi
 done
-if [ "$COUNT" -lt 24 ]; then
-  echo "PROFILE_FAIL expected_at_least_24 got=$COUNT"
+if [ "$COUNT" -lt 26 ]; then
+  echo "PROFILE_FAIL expected_at_least_26 got=$COUNT"
   exit 1
 fi
 echo "PROFILE_PASS count=$COUNT"

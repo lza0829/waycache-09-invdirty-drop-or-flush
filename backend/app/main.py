@@ -98,6 +98,16 @@ def api_maint_run():
     return _sanitize(views.maint_view(force_run=True))
 
 
+@app.get("/api/invdirty")
+def api_invdirty_get():
+    return _sanitize(views.invdirty_view(force_run=False))
+
+
+@app.post("/api/invdirty")
+def api_invdirty_run():
+    return _sanitize(views.invdirty_view(force_run=True))
+
+
 @app.get("/api/watchdog")
 def api_watchdog_get():
     return _sanitize(views.watchdog_view(force_run=False))
